@@ -1,0 +1,18 @@
+[workspace]
+members = ["plugins/*"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+bastion-plugin = { git = "https://github.com/ZexCloud/bastion", tag = "v0.24.0" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[workspace.lints.clippy]
+collapsible_if = "allow"
