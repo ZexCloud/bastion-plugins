@@ -21,6 +21,8 @@ running and opens its port on your router. The section shows who plays and the c
 * `s` starts and stops (the world is saved), `r` restarts, `e` holds the settings.
 * `u` updates Pumpkin. The world is copied to `world-before-update` first.
 * By default only people you add may join. Pumpkin's statistics are off unless you switch them on.
+* Pumpkin's builds need a very new C library (glibc 2.43; Debian 13 has 2.41). Where the system's is too old,
+  the plugin fetches Debian's newer one into its own folder, for Pumpkin alone. The system is not changed.
 * Everything else is in `plugins/pumpkin/data/pumpkin.toml` in Bastion's folder; the plugin only changes what
   its forms show.
 

@@ -150,6 +150,8 @@ fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
         return Err("the download is damaged (wrong checksum); try again".into());
     }
     std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755)).map_err(say)?;
+    let cache = to.parent().ok_or("no folder")?;
+    crate::lib_c::provide(part, cache)?;
     std::fs::rename(part, to).map_err(say)
 }
 

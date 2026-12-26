@@ -3,6 +3,7 @@
 //! and shows who plays. Pumpkin itself is a program of its own (GPL-3.0), not part of this plugin.
 
 mod fetch;
+mod lib_c;
 mod server;
 
 use bastion_plugin::*;
@@ -13,6 +14,8 @@ use std::path::{Path, PathBuf};
 const SERVICE: &str = "server";
 /// In the plugin's folder. `cache` is not in the backups: it can be fetched again.
 const PROGRAM: &str = "./cache/pumpkin";
+/// A script that starts it, see `lib_c`.
+const START: &str = "./cache/start";
 const MODES: [&str; 3] = ["Survival", "Creative", "Adventure"];
 const LEVELS: [&str; 4] = ["Peaceful", "Easy", "Normal", "Hard"];
 const LISTED: &str = "people I add";
@@ -147,7 +150,14 @@ impl Pumpkin {
             std::fs::rename(&tmp, &file)
         };
         write().map_err(|e| format!("pumpkin.toml: {e}"))?;
-        host::console_service(SERVICE, PROGRAM, &[], &[])?;
+        let start = self.data.join(START);
+        std::fs::write(&start, lib_c::script(&self.data))
+            .and_then(|_| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&start, std::fs::Permissions::from_mode(0o755))
+            })
+            .map_err(|e| format!("{START}: {e}"))?;
+        host::console_service(SERVICE, START, &[], &[])?;
         self.doors(&s)
     }
 
@@ -758,10 +768,11 @@ impl Plugin for Pumpkin {
 plugin!(
     Pumpkin,
     r#"{
-        "id": "pumpkin", "name": "Minecraft", "icon": "▩", "version": "0.1.0", "api": 2,
+        "id": "pumpkin", "name": "Minecraft", "icon": "▩", "version": "0.1.1", "api": 2,
         "author": "ZexCloud",
         "about": "a Minecraft server in a minute, with Pumpkin (pumpkinmc.org), written in Rust",
         "refresh": 1,
-        "permissions": ["net:api.github.com", "run:curl", "run:./cache/pumpkin", "service", "open"]
+        "permissions": ["net:api.github.com", "net:github.com", "net:snapshot.debian.org", "run:curl",
+            "run:./cache/start", "service", "open"]
     }"#
 );
