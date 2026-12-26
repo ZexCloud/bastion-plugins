@@ -31,6 +31,10 @@ pub struct Setup {
     pub secret: String,
     /// of the program that was fetched
     pub version: String,
+    /// the one Minecraft version that may join
+    pub minecraft: String,
+    pub bedrock_version: String,
+    pub nightly: bool,
 }
 
 impl Default for Setup {
@@ -50,6 +54,26 @@ impl Default for Setup {
             ask_port: 0,
             secret: String::new(),
             version: String::new(),
+            minecraft: String::new(),
+            bedrock_version: String::new(),
+            nightly: false,
+        }
+    }
+}
+
+impl Setup {
+    /// Settings from before 0.2.0 of this plugin have everything in the version.
+    pub fn fill_in(&mut self) {
+        if let Some((p, java, bedrock)) = crate::fetch::versions(&self.version) {
+            (self.version, self.minecraft, self.bedrock_version) = (p, java, bedrock);
+        }
+    }
+
+    pub fn version_words(&self) -> String {
+        if self.nightly || self.version.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{} stable", self.version)
         }
     }
 }
@@ -100,6 +124,18 @@ pub fn configure(old: &str, s: &Setup, v6: bool) -> Result<String, String> {
     at(&mut t, &["telemetry"]).insert("enabled".into(), s.telemetry.into());
     // Bastion looks for updates itself
     at(&mut t, &["update_checker"]).insert("enabled".into(), false.into());
+    toml::to_string(&t).map_err(|e| e.to_string())
+}
+
+/// What the user decided about a plugin's permissions, by the name it gives itself.
+pub fn allow(text: &str, plugin: &str, yes: &[String], no: &[String]) -> Result<String, String> {
+    let mut t: Table = text
+        .parse()
+        .map_err(|e| format!("pumpkin.toml has a mistake: {e}"))?;
+    let o = at(&mut t, &["plugins", "overrides", plugin]);
+    let list = |v: &[String]| Toml::Array(v.iter().map(|s| s.clone().into()).collect());
+    o.insert("allowed_permissions".into(), list(yes));
+    o.insert("blocked_permissions".into(), list(no));
     toml::to_string(&t).map_err(|e| e.to_string())
 }
 
@@ -250,7 +286,27 @@ mod tests {
         assert_eq!(m["address"].as_str(), Some("127.0.0.1:5"));
         assert_eq!(configure(&new, &s, true).unwrap(), new);
         assert!(configure("a = ", &s, true).is_err());
+        let a = allow(&new, "x-y", &["net".into()], &[]).unwrap();
+        let t: Table = a.parse().unwrap();
+        let o = &t["plugins"]["overrides"]["x-y"];
+        assert_eq!(o["allowed_permissions"][0].as_str(), Some("net"));
+        assert_eq!(t["pvp"]["enabled"].as_bool(), Some(false));
         assert!(configure("", &s, false).unwrap().contains("0.0.0.0:25565"));
+    }
+
+    #[test]
+    fn settings_from_the_first_version_are_understood() {
+        let old = r#"{"motd":"x","port":25570,"version":"0.3.1+26.4.1-26.70"}"#;
+        let mut s: Setup = serde_json::from_str(old).unwrap();
+        s.fill_in();
+        assert_eq!(
+            (s.version.as_str(), s.minecraft.as_str(), s.port),
+            ("0.3.1", "26.4.1", 25570)
+        );
+        assert_eq!(s.version_words(), "0.3.1 stable");
+        let again = s.clone();
+        s.fill_in();
+        assert_eq!(s, again);
     }
 
     #[test]

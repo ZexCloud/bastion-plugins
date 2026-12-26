@@ -13,14 +13,27 @@ From the shell: `bastion plugin add pumpkin`.
 
 ## Minecraft
 
-Answer a few questions, and Bastion fetches Pumpkin's own release (checksum checked), starts it, keeps it
-running and opens its port on your router. The section shows who plays and the console.
+Choose the version, answer a few questions, and the plugin fetches Pumpkin's own release (checksum checked),
+starts it, keeps it running and opens its port on your router.
 
-* `a` lets someone in, `o` gives or takes the right to use every command, `k` kicks, `b` bans or pardons,
-  `d` takes someone off the list, `c` writes to the chat; with `/` in front it is a command.
-* `s` starts and stops (the world is saved), `r` restarts, `e` holds the settings.
-* `u` updates Pumpkin. The world is copied to `world-before-update` first.
-* By default only people you add may join. Pumpkin's statistics are off unless you switch them on.
+**The version.** A Pumpkin lets in exactly one version of Minecraft. The setup lists what there is, like
+"Minecraft 26.4.1 · stable 0.3.1" or "Minecraft 26.4.1 · nightly 2026-12-26", and the screen always says which
+one your players need. `u` changes it later or updates. The world is copied to `world-before-update` first.
+Since an older Minecraft cannot open a newer world, older ones are only offered for a new server.
+
+**The screen** shows how long it runs, who plays, processor, memory, speed (ticks per second), the size of the
+world, the people, the server's plugins and the console. If the server ends by itself, it says why and Bastion
+starts it again.
+
+* **People:** `a` lets someone in, `o` gives or takes the right to use every command, `k` kicks, `b` bans or
+  pardons, `d` takes someone off the list. By default only people you add may join.
+* **The server's plugins** (`→` goes to the list): `p` shows what
+  [Pumpkin's marketplace](https://market.pumpkinmc.org) has, `f` searches, `Enter` gets one. `space` switches
+  one off and on, `d` removes it, `n` updates them all. When one wants permissions, `Enter` shows which, and you
+  decide about each. This uses `ppm`, Pumpkin's package manager, which stays in the plugin's own folder.
+  The server restarts for changes; when somebody is playing, it waits for your `r`.
+* `c` writes to the chat; with `/` in front it is a command. `s` starts and stops (the world is saved), `r`
+  restarts, `e` holds the settings. Pumpkin's statistics are off unless you switch them on.
 * Pumpkin's builds need a very new C library (glibc 2.43; Debian 13 has 2.41). Where the system's is too old,
   the plugin fetches Debian's newer one into its own folder, for Pumpkin alone. The system is not changed.
 * Everything else is in `plugins/pumpkin/data/pumpkin.toml` in Bastion's folder; the plugin only changes what

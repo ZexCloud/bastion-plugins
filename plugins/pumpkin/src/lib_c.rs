@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 /// Debian's archive of everything it ever released: these addresses stay.
@@ -86,8 +85,9 @@ enum Trial {
     No(String),
 }
 
-/// Does it start at all? Only shows its help.
-fn trial(program: &Path, front: &[String], dir: &Path) -> Trial {
+/// Does it start at all? Only the loader has a look: older versions of Pumpkin would start a server,
+/// whatever they are asked.
+fn trial(program: &Path, front: &[String]) -> Trial {
     let mut c = match front.split_first() {
         Some((loader, rest)) => {
             let mut c = Command::new(loader);
@@ -96,68 +96,58 @@ fn trial(program: &Path, front: &[String], dir: &Path) -> Trial {
         }
         None => Command::new(program),
     };
-    let errors = dir.join("trial");
-    let mut run = || -> std::io::Result<Option<std::process::ExitStatus>> {
-        let mut child = c
-            .arg("--help")
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&errors)?)
-            .spawn()?;
-        let end = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < end {
-            if let Some(s) = child.try_wait()? {
-                return Ok(Some(s));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        // it does something, so it starts
-        let _ = child.kill();
-        let _ = child.wait();
-        Ok(None)
-    };
-    let r = run();
-    let said = std::fs::read(&errors).unwrap_or_default();
-    let said = String::from_utf8_lossy(&said).into_owned();
-    let _ = std::fs::remove_file(&errors);
-    judge(r, &said)
+    let o = c
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .stdin(Stdio::null())
+        .output();
+    let said = o
+        .as_ref()
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap_or_default();
+    judge(o.map(|o| o.status), &said)
 }
 
-fn judge(r: std::io::Result<Option<std::process::ExitStatus>>, said: &str) -> Trial {
+fn judge(r: std::io::Result<std::process::ExitStatus>, said: &str) -> Trial {
     match r {
-        Ok(None) => Trial::Fine,
-        Ok(Some(s)) if s.success() => Trial::Fine,
+        Ok(s) if s.success() && !said.contains("GLIBC_") => Trial::Fine,
         _ if said.contains("GLIBC_") => Trial::OldLibrary,
         // there is no loader of this kind at all, as on Alpine
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Trial::OldLibrary,
         Err(e) => Trial::No(e.to_string()),
-        Ok(Some(s)) => Trial::No(format!("{s} {}", said.lines().next().unwrap_or(""))),
+        Ok(s) => Trial::No(format!("{s} {}", said.lines().next().unwrap_or(""))),
     }
 }
 
-/// See that `program` can run here, and fetch the library if that is what is missing.
-pub fn provide(program: &Path, cache: &Path) -> Result<(), String> {
+/// What has to stand in front of a program here: see [`script`].
+pub fn front(cache: &Path) -> Vec<String> {
+    with(&cache.join("lib"))
+}
+
+/// See that `program` can run here, and fetch the library if that is what is missing. `server` = it
+/// is Pumpkin, which decides whether the library is needed at all.
+pub fn provide(program: &Path, cache: &Path, server: bool) -> Result<(), String> {
     let lib = cache.join("lib");
-    match trial(program, &[], cache) {
+    match trial(program, &[]) {
         Trial::Fine => {
-            let _ = std::fs::remove_dir_all(&lib);
+            if server {
+                let _ = std::fs::remove_dir_all(&lib);
+            }
             return Ok(());
         }
-        Trial::No(e) => return Err(format!("Pumpkin does not run on this machine: {e}")),
+        Trial::No(e) => return Err(format!("it does not run on this machine: {e}")),
         Trial::OldLibrary => {}
     }
     // perhaps the one from last time is enough
-    if !with(&lib).is_empty() && matches!(trial(program, &with(&lib), cache), Trial::Fine) {
+    if !with(&lib).is_empty() && matches!(trial(program, &with(&lib)), Trial::Fine) {
         return Ok(());
     }
     fetch(&lib)?;
-    match trial(program, &with(&lib), cache) {
+    match trial(program, &with(&lib)) {
         Trial::Fine => Ok(()),
         Trial::OldLibrary => {
             Err("this Pumpkin needs a newer system than the plugin knows; look for an update of the plugin (F7, u)".into())
         }
-        Trial::No(e) => Err(format!("Pumpkin does not run on this machine: {e}")),
+        Trial::No(e) => Err(format!("it does not run on this machine: {e}")),
     }
 }
 
@@ -251,7 +241,7 @@ mod tests {
     #[test]
     fn an_old_library_is_recognised() {
         use std::os::unix::process::ExitStatusExt;
-        let s = |n| Ok(Some(std::process::ExitStatus::from_raw(n)));
+        let s = |n| Ok(std::process::ExitStatus::from_raw(n));
         let e = "./p: /lib/libm.so.6: version `GLIBC_2.43' not found (required by ./p)";
         assert!(matches!(judge(s(256), e), Trial::OldLibrary));
         assert!(matches!(judge(s(0), ""), Trial::Fine));
@@ -271,7 +261,7 @@ mod tests {
         fetch(&d.join("cache/lib")).unwrap();
         let w = with(&d.join("cache/lib"));
         assert_eq!(w.len(), 3);
-        let r = trial(Path::new("/bin/ls"), &w, &d);
+        let r = trial(Path::new("/bin/ls"), &w);
         assert!(matches!(r, Trial::Fine));
         // and the script is one the shell understands
         std::fs::copy("/bin/ls", d.join("cache/pumpkin")).unwrap();

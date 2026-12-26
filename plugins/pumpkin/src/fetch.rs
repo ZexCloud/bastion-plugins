@@ -2,6 +2,7 @@
 //! show how far it is.
 
 use bastion_plugin::host;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
@@ -10,40 +11,200 @@ use std::{
     sync::mpsc::{Receiver, channel},
 };
 
-const LATEST: &str = "https://api.github.com/repos/Pumpkin-MC/Pumpkin/releases/latest";
+const SERVER: &str = "Pumpkin-MC/Pumpkin";
+const PPM: &str = "Pumpkin-MC/ppm";
 
-#[derive(Clone, Debug, PartialEq)]
+/// A program to fetch.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Release {
+    /// `0.3.1` or `nightly 2026-12-26`
     pub version: String,
+    /// the one Minecraft version whose players it lets in; empty = not known
+    pub minecraft: String,
+    pub bedrock: String,
+    pub nightly: bool,
     pub url: String,
     pub sha256: String,
     pub size: u64,
 }
 
-/// The file of a release that suits a processor. `modern` = x86-64-v3.
-fn pick(v: &serde_json::Value, arch: &str, modern: bool) -> Result<Release, String> {
-    let names: &[&str] = match (arch, modern) {
-        ("x86_64", true) => &["pumpkin-X64-v3-Linux", "pumpkin-X64-Linux"],
-        ("x86_64", false) => &["pumpkin-X64-Linux"],
-        ("aarch64", _) => &["pumpkin-ARM64-Linux"],
-        _ => &[],
-    };
+impl Release {
+    /// For the user to choose from.
+    pub fn label(&self) -> String {
+        let kind = if self.nightly { "" } else { "stable " };
+        match self.minecraft.as_str() {
+            "" => format!("{kind}{}", self.version),
+            m => format!("Minecraft {m} · {kind}{}", self.version),
+        }
+    }
+}
+
+/// `0.3.1+26.4.1-26.70` → Pumpkin's, Minecraft Java's and Bedrock's version.
+pub fn versions(tag: &str) -> Option<(String, String, String)> {
+    let (p, rest) = tag.split_once('+')?;
+    let (java, bedrock) = rest.split_once('-').unwrap_or((rest, ""));
+    let fine = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    (!p.is_empty() && !java.is_empty() && fine(java) && fine(bedrock))
+        .then(|| (p.into(), java.into(), bedrock.into()))
+}
+
+/// The file of a release that suits this processor.
+fn file(v: &Value, names: &[&str]) -> Result<Release, String> {
     let assets = v["assets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let a = names
         .iter()
         .find_map(|n| assets.iter().find(|a| a["name"] == *n))
-        .ok_or("Pumpkin's newest release has no program for this processor")?;
+        .ok_or("there is no program for this processor in the release")?;
     let sha256 = a["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
         .filter(|d| d.len() == 64)
-        .ok_or("Pumpkin's newest release comes without a checksum")?;
+        .ok_or("the release comes without a checksum")?;
     Ok(Release {
         version: v["tag_name"].as_str().unwrap_or("?").into(),
         url: a["browser_download_url"].as_str().unwrap_or("").into(),
         sha256: sha256.into(),
         size: a["size"].as_u64().unwrap_or(0),
+        ..Default::default()
     })
+}
+
+/// `modern` = x86-64-v3.
+fn server_names(arch: &str, modern: bool) -> &'static [&'static str] {
+    match (arch, modern) {
+        ("x86_64", true) => &["pumpkin-X64-v3-Linux", "pumpkin-X64-Linux"],
+        ("x86_64", false) => &["pumpkin-X64-Linux"],
+        ("aarch64", _) => &["pumpkin-ARM64-Linux"],
+        _ => &[],
+    }
+}
+
+/// The newest stable release for each Minecraft version, newest first. Older ones cannot be asked
+/// who is playing.
+fn stable(list: &Value, names: &[&str]) -> Vec<Release> {
+    let mut v: Vec<Release> = vec![];
+    for r in list.as_array().into_iter().flatten() {
+        if r["prerelease"] != false || r["draft"] == true {
+            continue;
+        }
+        let Some((p, java, bedrock)) = versions(r["tag_name"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        if p.starts_with("0.0.") || p.starts_with("0.1.") || p == "0.2.0" || p == "0.2.1" {
+            continue;
+        }
+        if v.iter().any(|x| x.minecraft == java) {
+            continue;
+        }
+        if let Ok(f) = file(r, names) {
+            v.push(Release {
+                version: p,
+                minecraft: java,
+                bedrock,
+                ..f
+            });
+        }
+    }
+    v
+}
+
+fn after<'a>(text: &'a str, mark: &str) -> &'a str {
+    text.split_once(mark)
+        .and_then(|t| t.1.split_whitespace().next())
+        .unwrap_or("")
+}
+
+fn nightly(list: &Value, names: &[&str]) -> Option<Release> {
+    let r = list
+        .as_array()?
+        .iter()
+        .find(|r| r["tag_name"] == "nightly")?;
+    let body = r["body"].as_str().unwrap_or("");
+    let f = file(r, names).ok()?;
+    let mut n = Release {
+        version: format!("nightly {}", after(body, "Generated on:")),
+        nightly: true,
+        ..f
+    };
+    // only the source says which Minecraft it is for
+    let commit = after(body, "From commit:");
+    if !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let at = format!("https://raw.githubusercontent.com/{SERVER}/{commit}/Cargo.toml");
+        if let Ok(t) = ask(&at)
+            && let Some((_, java, bedrock)) = cargo_version(&t)
+        {
+            (n.minecraft, n.bedrock) = (java, bedrock);
+        }
+    }
+    Some(n)
+}
+
+fn cargo_version(text: &str) -> Option<(String, String, String)> {
+    let t: toml::Table = text.parse().ok()?;
+    versions(
+        t.get("workspace")?
+            .get("package")?
+            .get("version")?
+            .as_str()?,
+    )
+}
+
+fn ask(url: &str) -> Result<String, String> {
+    let r = host::http(
+        "GET",
+        url,
+        &[
+            ("Accept", "application/vnd.github+json"),
+            ("User-Agent", "bastion-plugin"),
+        ],
+        None,
+    )?;
+    match r.status {
+        200 => Ok(r.body),
+        403 | 429 => Err("GitHub has had enough questions from here; try again in an hour".into()),
+        s => Err(format!("GitHub answered {s}; try again later")),
+    }
+}
+
+/// What can be installed: newest stable, nightly, then stable ones for older Minecraft versions.
+pub fn offers() -> Result<Vec<Release>, String> {
+    let t = ask(&format!(
+        "https://api.github.com/repos/{SERVER}/releases?per_page=30"
+    ))?;
+    let list: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+    let names = server_names(std::env::consts::ARCH, modern());
+    let mut v = stable(&list, names);
+    if let Some(n) = nightly(&list, names) {
+        v.insert(v.len().min(1), n);
+    }
+    if v.is_empty() {
+        return Err("there is no Pumpkin for this processor".into());
+    }
+    Ok(v)
+}
+
+/// Pumpkin's package manager.
+pub fn ppm() -> Result<Release, String> {
+    let names: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &["ppm-X64-Linux"],
+        "aarch64" => &["ppm-ARM64-Linux"],
+        _ => &[],
+    };
+    // on a thread, where Bastion cannot be asked
+    let o = Command::new("curl")
+        .args(["-q", "-fsSL", "--proto", "=https", "--max-time", "30"])
+        .args(["-A", "bastion-plugin", "--url"])
+        .arg(format!(
+            "https://api.github.com/repos/{PPM}/releases/latest"
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    let v: Value = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+    file(&v, names)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -60,23 +221,6 @@ fn modern() -> bool {
 #[cfg(not(target_arch = "x86_64"))]
 fn modern() -> bool {
     false
-}
-
-pub fn latest() -> Result<Release, String> {
-    let r = host::http(
-        "GET",
-        LATEST,
-        &[
-            ("Accept", "application/vnd.github+json"),
-            ("User-Agent", "bastion-plugin"),
-        ],
-        None,
-    )?;
-    if r.status != 200 {
-        return Err(format!("GitHub answered {}; try again later", r.status));
-    }
-    let v = serde_json::from_str(&r.body).map_err(|e| e.to_string())?;
-    pick(&v, std::env::consts::ARCH, modern())
 }
 
 /// A download on its way.
@@ -120,7 +264,7 @@ impl Fetching {
     }
 }
 
-fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
+pub fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let o = Command::new("curl")
         .args(["-q", "-fsSL", "--proto", "=https", "--retry", "3", "-o"])
@@ -151,7 +295,7 @@ fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
     }
     std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755)).map_err(say)?;
     let cache = to.parent().ok_or("no folder")?;
-    crate::lib_c::provide(part, cache)?;
+    crate::lib_c::provide(part, cache, to.ends_with("pumpkin.new"))?;
     std::fs::rename(part, to).map_err(say)
 }
 
@@ -174,24 +318,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_right_file_is_taken() {
+    fn versions_and_files_are_found() {
         let f = |n: &str| {
             json!({"name": n, "size": 5, "browser_download_url": format!("https://x/{n}"),
                    "digest": format!("sha256:{}", "a".repeat(64))})
         };
-        let v = json!({"tag_name": "1", "assets": [
-            f("pumpkin-X64-Windows.exe"), f("pumpkin-X64-Linux"), f("pumpkin-X64-v3-Linux"),
-            f("pumpkin-ARM64-Linux")]});
-        let url = |a, m| pick(&v, a, m).unwrap().url;
-        assert_eq!(url("x86_64", false), "https://x/pumpkin-X64-Linux");
+        let r = |tag: &str, pre: bool| {
+            json!({"tag_name": tag, "prerelease": pre, "body": "From commit: zz\nGenerated on: 2026-12-26 04:15 UTC",
+                   "assets": [f("pumpkin-X64-Windows.exe"), f("pumpkin-X64-Linux"),
+                              f("pumpkin-X64-v3-Linux"), f("pumpkin-ARM64-Linux")]})
+        };
+        let list = json!([
+            r("nightly", true),
+            r("0.3.1+26.4.1-26.70", false),
+            r("0.3.0+26.4-26.70", false),
+            r("0.2.3+26.3-26.60", false),
+            r("0.2.2+26.3-26.60", false),
+            r("0.1.0-dev+26.2-26.45", false),
+        ]);
+        let names = server_names("x86_64", false);
+        let v = stable(&list, names);
+        let l: Vec<String> = v.iter().map(Release::label).collect();
+        assert_eq!(
+            l,
+            [
+                "Minecraft 26.4.1 · stable 0.3.1",
+                "Minecraft 26.4 · stable 0.3.0",
+                "Minecraft 26.3 · stable 0.2.3"
+            ]
+        );
+        assert_eq!(v[0].url, "https://x/pumpkin-X64-Linux");
+        assert_eq!(v[0].bedrock, "26.70");
+        assert_eq!(nightly(&list, names).unwrap().label(), "nightly 2026-12-26");
+        let url = |a, m| stable(&list, server_names(a, m))[0].url.clone();
         assert_eq!(url("x86_64", true), "https://x/pumpkin-X64-v3-Linux");
         assert_eq!(url("aarch64", false), "https://x/pumpkin-ARM64-Linux");
-        assert!(pick(&v, "riscv64", false).is_err());
+        assert!(stable(&list, server_names("riscv64", false)).is_empty());
         let bare = json!({"assets": [{"name": "pumpkin-X64-Linux"}]});
-        assert!(
-            pick(&bare, "x86_64", false)
-                .unwrap_err()
-                .contains("checksum")
-        );
+        assert!(file(&bare, names).unwrap_err().contains("checksum"));
+        let c = "[workspace.package]\nversion = \"0.3.1+26.4.1-26.70\"\n";
+        assert_eq!(cargo_version(c).unwrap().1, "26.4.1");
+        assert!(versions("canary").is_none());
     }
 }
