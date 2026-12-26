@@ -1,1 +1,52 @@
-{"name": "Bastion plugins", "plugins": []}
+{
+  "name": "Bastion plugins",
+  "plugins": [
+    {
+      "id": "pulse",
+      "name": "Pulse",
+      "version": "0.1.0",
+      "about": "live graphs of the processor and the network",
+      "author": "ZexCloud",
+      "files": {
+        "aarch64": {
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pulse-0.1.0-linux-aarch64",
+          "sha256": "5dc487c48dbb464890496b4d13e5b2899ba58101baec044da4203a18b5bdfb57"
+        },
+        "x86_64": {
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pulse-0.1.0-linux-x86_64",
+          "sha256": "e3e5825460f1a7764136cb21bc213107e2eace19bcd4cbdf52a26ae28d720c31"
+        }
+      }
+    },
+    {
+      "id": "pumpkin",
+      "name": "Minecraft",
+      "version": "0.1.0",
+      "about": "a Minecraft server in a minute, with Pumpkin (pumpkinmc.org), written in Rust",
+      "author": "ZexCloud",
+      "files": {
+        "aarch64": {
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.1.0-linux-aarch64",
+          "sha256": "aea0255eca8581be5d3346af3cb0b958e349f1a51ea8ec63c6706c407d651864"
+        },
+        "x86_64": {
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.1.0-linux-x86_64",
+          "sha256": "6d79d0da09b54d009496d78b36d6f0e17c3f081f291a910ee391df96e12c9a91"
+        }
+      }
+    },
+    {
+      "id": "services",
+      "name": "Services",
+      "version": "0.1.0",
+      "about": "what systemd runs here: what failed, logs, start and stop",
+      "author": "ZexCloud",
+      "files": {
+        "any": {
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/services-0.1.0.wasm",
+          "sha256": "039a785603fa477028cabb275ecf225fe28773e348deebc78aefba53fbe4bef5"
+        }
+      }
+    }
+  ]
+}
