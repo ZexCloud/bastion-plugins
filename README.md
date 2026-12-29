@@ -16,10 +16,23 @@ From the shell: `bastion plugin add pumpkin`.
 Choose the version, answer a few questions, and the plugin fetches Pumpkin's own release (checksum checked),
 starts it, keeps it running and opens its port on your router.
 
-**The version.** A Pumpkin lets in exactly one version of Minecraft. The setup lists what there is, like
-"Minecraft 26.4.1 · stable 0.3.1" or "Minecraft 26.4.1 · nightly 2026-12-26", and the screen always says which
-one your players need. `u` changes it later or updates. The world is copied to `world-before-update` first.
-Since an older Minecraft cannot open a newer world, older ones are only offered for a new server.
+**The version.** First choose *stable* or *nightly*. For stable, a list shows every release there is, and which
+Minecraft (Java) your players need for each:
+
+| Pumpkin | who can join |
+|---|---|
+| for Minecraft 26.4.1 (0.3.1) | only 26.4.1; with the translator below, 1.7.2 to 26.4.1 |
+| 0.3.0, 0.2.2, 0.2.1, 0.2.0 | only the one version in the list |
+| 0.1.0-dev, the first one | 1.7.2 to 26.2 |
+
+`u` changes the version later or updates. The world is copied to `world-before-update` first. An older Minecraft
+cannot open a newer world: when you go back to one, your world is put aside as `world-of-26.4.1`, and a new one
+starts. 0.2.1 has a mistake that makes it hang when it stops; the plugin has it save the world before.
+
+**The translator** is [pumpkin-java-multiversion](https://github.com/Pumpkin-MC/pumpkin-java-multiversion), made
+by Pumpkin's own makers (GPL-3.0). Where there is one for the version you choose, it is set up along with it, and
+`v` adds it to a server you already have. It is in the list of the server's plugins as "Older Minecraft versions",
+so `space` switches it off. It needs about 50 MB of memory.
 
 **The screen** shows how long it runs, who plays, processor, memory, speed (ticks per second), the size of the
 world, the people, the server's plugins and the console. If the server ends by itself, it says why and Bastion

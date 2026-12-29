@@ -124,6 +124,20 @@ pub fn size(p: &Path) -> u64 {
         .sum()
 }
 
+/// Seconds since something in a folder was written.
+pub fn quiet_for(p: &Path) -> f64 {
+    std::fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => quiet_for(&e.path()),
+            _ => (e.metadata().and_then(|m| m.modified()).ok())
+                .map_or(0.0, |t| t.elapsed().map_or(0.0, |d| d.as_secs_f64())),
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 pub fn duration(s: u64) -> String {
     match (s / 86400, s / 3600 % 24, s / 60 % 60) {
         (0, 0, 0) => format!("{s} s"),

@@ -27,6 +27,8 @@ const MODES: [&str; 3] = ["Survival", "Creative", "Adventure"];
 const LEVELS: [&str; 4] = ["Peaceful", "Easy", "Normal", "Hard"];
 const LISTED: &str = "people I add";
 const EVERYONE: &str = "everyone";
+const STABLE: &str = "stable";
+const NIGHTLY: &str = "nightly";
 
 /// Something ppm does meanwhile.
 struct Work {
@@ -68,6 +70,10 @@ struct Pumpkin {
     market: Option<(String, Vec<Offer>)>,
     /// versions to choose from
     offers: Vec<Release>,
+    /// the list of stable versions is on the screen
+    choosing: bool,
+    /// what would let older players into the server there is
+    older: Option<Release>,
     /// a newer release that was found
     newer: Option<Release>,
     /// waits for an answer
@@ -147,9 +153,7 @@ impl Pumpkin {
         self.pid = host::running(SERVICE);
         self.stats.look(self.pid);
         let Some(s) = &self.setup else { return };
-        self.status = self
-            .pid
-            .and_then(|_| server::status(s.ask_port, &s.secret).ok());
+        self.status = self.pid.and_then(|_| server::status(s).ok());
         if self.status.is_some() && !self.queue.is_empty() {
             for c in std::mem::take(&mut self.queue) {
                 self.send(&c);
@@ -192,7 +196,7 @@ impl Pumpkin {
     }
 
     fn playing(&self) -> usize {
-        self.status.as_ref().map_or(0, |s| s.players.len())
+        self.status.as_ref().map_or(0, |s| s.count)
     }
 
     /// The plugins changed. With nobody there the server can restart at once.
@@ -306,10 +310,35 @@ impl Pumpkin {
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        if host::running(SERVICE).is_some() {
+            match self.setup.as_ref().map_or("", |s| s.version.as_str()) {
+                "0.2.1" => self.save_world(),
+                v if v == "0.2.0" || v.starts_with("0.1.") => self.say_stop(),
+                _ => {}
+            }
+        }
         host::stop_service(SERVICE)?;
         self.pid = None;
         self.status = None;
         Ok(())
+    }
+
+    /// The first versions get stuck when the system tells them to end, but not when the console does.
+    fn say_stop(&self) {
+        if host::input(SERVICE, "stop").is_ok() {
+            wait(15, || host::running(SERVICE).is_none());
+        }
+    }
+
+    /// 0.2.1 gets stuck in any case and is killed then, so have the world written down before.
+    fn save_world(&self) {
+        if host::input(SERVICE, "save-all").is_err() {
+            return;
+        }
+        // it says that it is done before it is
+        let world = self.data.join("world");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        wait(15, || stats::quiet_for(&world) >= 2.0);
     }
 
     fn restart(&mut self) {
@@ -343,7 +372,24 @@ impl Pumpkin {
         let had = self.program().is_file();
         self.stop()?;
         let world = self.data.join("world");
-        if had && world.is_dir() {
+        let was = self.setup.as_ref().map_or("", |s| s.minecraft.as_str());
+        let aside = is_older(&new.minecraft, was)
+            .then(|| (1..).map(|i| self.data.join(world_name(was, i))))
+            .and_then(|mut v| v.find(|p| !p.exists()));
+        let mut kept = "world-before-update".to_string();
+        if had
+            && world.is_dir()
+            && let Some(to) = aside
+        {
+            // it could not read this one
+            kept = to.file_name().unwrap_or_default().to_string_lossy().into();
+            if let Err(e) = std::fs::rename(&world, &to) {
+                let _ = self.launch();
+                return Err(format!(
+                    "not changed: the world could not be put aside: {e}"
+                ));
+            }
+        } else if had && world.is_dir() {
             // a newer Pumpkin may change how worlds are kept
             let aside = self.data.join("world-before-update");
             let _ = std::fs::remove_dir_all(&aside);
@@ -354,24 +400,29 @@ impl Pumpkin {
         }
         std::fs::rename(self.data.join("cache/pumpkin.new"), self.program())
             .map_err(|e| e.to_string())?;
+        self.place_older(new.older.is_some())?;
         if let Some(s) = &mut self.setup {
             s.version = new.version.clone();
             s.minecraft = new.minecraft.clone();
-            s.bedrock_version = new.bedrock;
+            s.bedrock_version = new.bedrock.clone();
             s.nightly = new.nightly;
         }
         self.newer = None;
+        self.world = 0;
         self.keep();
         self.launch()?;
         let join = match new.minecraft.as_str() {
             "" => String::new(),
-            m => format!(": join with Minecraft Java {m}"),
+            _ => format!(
+                ": join with Minecraft Java {}",
+                new.players().trim_start_matches("only ")
+            ),
         };
         host::notify(
             true,
             if had {
                 format!(
-                    "now {}{join}. The world as it was is in world-before-update",
+                    "now {}{join}. The world as it was is in {kept}",
                     new.version
                 )
             } else {
@@ -381,31 +432,166 @@ impl Pumpkin {
         Ok(())
     }
 
-    /// Which Pumpkin, and so which Minecraft?
-    fn version_field(&self, now: Option<&str>) -> Field {
-        let l: Vec<String> = self.offers.iter().map(Release::label).collect();
-        let of: Vec<&str> = l.iter().map(String::as_str).collect();
-        let now = now.filter(|n| of.contains(n)).or(of.first().copied());
-        choice(
-            "version",
-            "Version",
-            "players need exactly this one · nightly = newest, less tested",
-            &of,
-            now.unwrap_or(""),
-        )
+    /// What came with the program goes to the server's plugins. One for another version would send
+    /// players nonsense, so it never stays.
+    fn place_older(&self, have: bool) -> Result<(), String> {
+        let dir = self.data.join("plugins");
+        let (on, off) = (
+            dir.join(format!("{}.wasm", ppm::OLDER)),
+            dir.join(format!("{}{}", ppm::OLDER, ppm::OFF)),
+        );
+        // switched off by the user
+        let to = if off.is_file() { &off } else { &on };
+        if have {
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::rename(self.data.join("cache").join(fetch::OLDER_NEW), to))
+                .map_err(|e| format!("plugins: {e}"))?;
+        } else {
+            let _ = std::fs::remove_file(on);
+            let _ = std::fs::remove_file(off);
+        }
+        Ok(())
     }
 
-    fn ask_setup(&mut self) {
-        let s = Setup::default();
+    /// `1.7.2 to 26.4.1`, or the one version that can join. And is it only one?
+    fn may_join(&self, s: &Setup) -> (String, bool) {
+        let of = self.files.iter().position(|f| f.stem == ppm::OLDER);
+        let older = of.is_some_and(|i| self.states.get(i) == Some(&State::Works));
+        let m = self
+            .status
+            .as_ref()
+            .map_or(s.minecraft.as_str(), |s| &s.minecraft);
+        match m.split_once('-') {
+            _ if m.is_empty() => (String::new(), true),
+            Some((a, b)) => (format!("{a} to {b}"), false),
+            None if older => (format!("{} to {m}", fetch::OLDEST), false),
+            None => (m.into(), true),
+        }
+    }
+
+    /// Get what lets older players into the server there is.
+    fn let_older_in(&mut self) {
+        let Some(r) = self.older.clone() else {
+            return host::notify(
+                false,
+                "this version of Pumpkin only takes its own Minecraft version; u has others",
+            );
+        };
+        let to = self.data.join(format!("plugins/{}.wasm", ppm::OLDER));
+        self.work("getting it", move |_| {
+            fetch::plain(&r, &to)
+                .map(|_| Done::Changed("older Minecraft versions can join now".into()))
+        });
+    }
+
+    /// First stable or nightly, then which one.
+    fn ask_kind(&mut self) {
         let Some(v) = tell(fetch::offers()) else {
             return;
         };
         self.offers = v;
+        let now = self.setup.as_ref().is_some_and(|s| s.nightly);
+        host::ask(
+            "kind",
+            "which Pumpkin?",
+            vec![choice(
+                "kind",
+                "Version",
+                "stable = the list comes next · nightly = can be broken",
+                &[STABLE, NIGHTLY],
+                if now { NIGHTLY } else { STABLE },
+            )],
+        );
+    }
+
+    fn versions_view(&self) -> View {
+        let now = self.setup.as_ref();
+        let newest = self.offers.iter().find(|r| !r.nightly);
+        let rows = (self.offers.iter().filter(|r| !r.nightly))
+            .map(|r| {
+                let note = if now.is_some_and(|s| s.version == r.version) {
+                    paint("good", "✓ you have it")
+                } else if Some(r) == newest {
+                    paint("good", "recommended")
+                } else if now.is_some_and(|s| is_older(&r.minecraft, &s.minecraft)) {
+                    paint("warn", "starts a new world")
+                } else if !r.players().starts_with("only") {
+                    paint("accent", "older Minecraft, too")
+                } else {
+                    "".into()
+                };
+                Row::new(
+                    &r.version,
+                    [
+                        bold("text", r.players()).into(),
+                        r.version.as_str().into(),
+                        paint("dim", r.date.as_str()).into(),
+                        note.into(),
+                    ],
+                )
+            })
+            .collect();
+        View::new("All stable versions")
+            .with(Block::lines([
+                "".into(),
+                " Look at the first column: which Minecraft do you and your friends play with?".into(),
+                paint(
+                    "dim",
+                    " \"1.7.2 to …\" lets all versions in between in. With \"only\", everybody needs exactly that one.",
+                )
+                .into(),
+                "".into(),
+            ]))
+            .with(Block::table(
+                "versions",
+                "",
+                &["Players' Minecraft (Java)", "Pumpkin", "from", ""],
+                rows,
+            ))
+            .hint("Enter", "choose")
+            .hint("Esc", "back")
+    }
+
+    /// The version is chosen: set up a server with it, or change the one there is.
+    fn picked(&mut self, r: Release) {
+        let Some(s) = &self.setup else {
+            let title = format!("new server · players' Minecraft: {}", r.players());
+            self.chosen = Some(r);
+            return Self::ask_setup(&title);
+        };
+        if s.version == r.version {
+            return host::notify(true, "that is the one you have");
+        }
+        let world = if is_older(&r.minecraft, &s.minecraft) {
+            format!(
+                "It cannot open your world, which is put aside as {}: a new world starts.",
+                world_name(&s.minecraft, 1)
+            )
+        } else {
+            "The world is copied first.".into()
+        };
+        host::confirm(
+            "version",
+            format!(
+                "Pumpkin {} (players need {}), {} MB? {world}{}",
+                r.version,
+                match r.players() {
+                    p if p.starts_with("only") => format!("exactly {}", r.minecraft),
+                    p => p,
+                },
+                r.megabytes(),
+                self.away()
+            ),
+        );
+        self.chosen = Some(r);
+    }
+
+    fn ask_setup(title: &str) {
+        let s = Setup::default();
         host::ask(
             "setup",
-            "new Minecraft server",
+            title,
             vec![
-                self.version_field(None),
                 field("motd", "Name", "shown in the list of servers", s.motd),
                 field(
                     "owner",
@@ -517,14 +703,18 @@ impl Pumpkin {
             p => format!("{a}:{p}"),
         };
         // the version first: with another one nobody gets in
-        let minecraft = self
-            .status
-            .as_ref()
-            .map_or(s.minecraft.as_str(), |s| &s.minecraft);
+        let (minecraft, one) = self.may_join(s);
         let mut a: Vec<Span> = vec![" ".into()];
         if !minecraft.is_empty() {
             a.push(bold("accent", format!("Minecraft Java {minecraft}")));
-            a.push(paint("dim", ", no other version · "));
+            a.push(paint(
+                "dim",
+                if one {
+                    ", no other version · "
+                } else {
+                    " · "
+                },
+            ));
         }
         a.push("join at ".into());
         if s.internet && !self.domain.is_empty() {
@@ -556,6 +746,18 @@ impl Pumpkin {
                 paint(
                     "warn",
                     " No domain in Bastion yet: friends need your public IP address (? shows how to get one).",
+                )
+                .into(),
+            );
+        }
+        if self.can_add_older() {
+            v.push(
+                paint(
+                    "accent",
+                    format!(
+                        " v lets players with an older Minecraft in, too: {} and newer",
+                        fetch::OLDEST
+                    ),
                 )
                 .into(),
             );
@@ -601,6 +803,10 @@ impl Pumpkin {
         v
     }
 
+    fn can_add_older(&self) -> bool {
+        self.older.is_some() && !self.files.iter().any(|f| f.stem == ppm::OLDER)
+    }
+
     /// Players, processor, memory, speed, side by side.
     fn cards(&self, s: &Setup) -> Block {
         let online = self.status.as_ref().map_or(&[][..], |s| &s.players);
@@ -634,7 +840,7 @@ impl Pumpkin {
         Block::Columns {
             columns: vec![
                 vec![Block::panel(
-                    &format!("Players {} of {}", online.len(), s.max),
+                    &format!("Players {} of {}", self.playing(), s.max),
                     // as high as the others
                     vec![Block::lines([names, "".into(), "".into()])],
                 )],
@@ -800,17 +1006,9 @@ impl Pumpkin {
         Ok(())
     }
 
-    fn change_version(&mut self, r: Release) {
-        host::confirm(
-            "version",
-            format!(
-                "{}, {} MB? The world is copied first.{}",
-                r.label(),
-                r.size / 1_000_000,
-                self.away()
-            ),
-        );
-        self.chosen = Some(r);
+    /// Not the newest, so chosen on purpose.
+    fn pins(&self, r: &Release) -> bool {
+        !r.nightly && self.offers.iter().find(|o| !o.nightly) != Some(r)
     }
 
     fn away(&self) -> String {
@@ -849,7 +1047,13 @@ impl Pumpkin {
             return false;
         }
         if key == "n" {
-            self.work("updating the plugins", |p| {
+            let older = self.files.iter().find(|f| f.stem == ppm::OLDER && f.on);
+            let to = self.data.join(format!("plugins/{}.wasm", ppm::OLDER));
+            let older = older.and(self.older.clone());
+            self.work("updating the plugins", move |p| {
+                if let Some(r) = older.filter(|r| !fetch::is(r, &to)) {
+                    fetch::plain(&r, &to)?;
+                }
                 p.update()
                     .map(|_| Done::Changed("the plugins are up to date".into()))
             });
@@ -882,9 +1086,31 @@ impl Pumpkin {
     }
 }
 
+fn wait(seconds: u32, done: impl Fn() -> bool) {
+    for _ in 0..seconds * 5 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// `26.4.1` → 26, 4, 1
 fn number(v: &str) -> Vec<u32> {
     v.split('.').filter_map(|p| p.parse().ok()).collect()
+}
+
+/// Is Minecraft `a` older than `b`? It cannot open `b`'s worlds then.
+fn is_older(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && number(a) < number(b)
+}
+
+/// Where the world of another version is put.
+fn world_name(minecraft: &str, i: u32) -> String {
+    match i {
+        1 => format!("world-of-{minecraft}"),
+        i => format!("world-of-{minecraft}-{i}"),
+    }
 }
 
 fn table(id: &str, title: &str, rows: Vec<Row>, none: &str) -> Block {
@@ -957,8 +1183,12 @@ impl Plugin for Pumpkin {
             && self.program().is_file()
             && let Ok(v) = fetch::offers()
         {
+            self.older = (v.iter().filter(|r| !r.minecraft.is_empty()))
+                .find(|r| r.minecraft == s.minecraft && r.older.is_some())
+                .and_then(|r| r.older.as_deref().cloned());
             self.newer = v
                 .into_iter()
+                .filter(|r| !s.pinned || r.minecraft == s.minecraft)
                 .find(|r| r.nightly == s.nightly)
                 .filter(|r| r.version != s.version);
         }
@@ -966,7 +1196,7 @@ impl Plugin for Pumpkin {
 
     fn view(&mut self, ui: &Ui) -> View {
         if let Some(f) = &self.fetching {
-            let (part, all) = (f.part(), f.release.size as f64 / 1e6);
+            let (part, all) = (f.part(), f.release.megabytes() as f64);
             return View::new("Minecraft")
                 .with(Block::Space)
                 .with(Block::text(format!(
@@ -981,6 +1211,9 @@ impl Plugin for Pumpkin {
                     format!("  {:.0} of {all:.0} MB", part * all).into(),
                 ]));
         }
+        if self.choosing {
+            return self.versions_view();
+        }
         let Some(s) = &self.setup else {
             return View::new("Minecraft")
                 .with(Block::lines([
@@ -988,7 +1221,7 @@ impl Plugin for Pumpkin {
                     bold("text", " Your own Minecraft server.").into(),
                     "".into(),
                     " It runs Pumpkin, a server written in Rust that needs little memory.".into(),
-                    " Press Enter, choose the version, answer a few questions, and it is set up.".into(),
+                    " Press Enter, choose stable or nightly, answer a few questions, and it is set up.".into(),
                     "".into(),
                     paint("dim", " Pumpkin is still being worked on: some things of the original game are missing, and worlds may").into(),
                     paint("dim", " have problems after updates. By starting it you accept Minecraft's EULA (minecraft.net/eula).").into(),
@@ -1069,9 +1302,26 @@ impl Plugin for Pumpkin {
         if self.fetching.is_some() {
             return;
         }
+        if self.choosing {
+            match key {
+                "esc" => self.choosing = false,
+                "enter" => {
+                    let r = self
+                        .offers
+                        .iter()
+                        .find(|r| !r.nightly && r.version == ui.row);
+                    if let Some(r) = r.cloned() {
+                        self.choosing = false;
+                        self.picked(r);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(s) = self.setup.clone() else {
             if key == "enter" {
-                self.ask_setup();
+                self.ask_kind();
             }
             return;
         };
@@ -1101,23 +1351,8 @@ impl Plugin for Pumpkin {
             }
             "r" => return self.restart(),
             "p" => return self.search(""),
-            "u" => {
-                let Some(v) = tell(fetch::offers()) else {
-                    return;
-                };
-                // an older Minecraft cannot open the world
-                self.offers = v
-                    .into_iter()
-                    .filter(|r| {
-                        r.minecraft.is_empty() || number(&r.minecraft) >= number(&s.minecraft)
-                    })
-                    .collect();
-                let now = (self.offers.iter())
-                    .find(|r| r.version == s.version)
-                    .map(Release::label);
-                let f = self.version_field(now.as_deref());
-                return host::ask("version", "Pumpkin's version", vec![f]);
-            }
+            "u" => return self.ask_kind(),
+            "v" if self.can_add_older() => return self.let_older_in(),
             "a" | "c" | "o" | "k" | "b" | "d" => {}
             _ => return,
         }
@@ -1181,6 +1416,10 @@ impl Plugin for Pumpkin {
             "restart" => self.restart(),
             "version" => {
                 if let Some(r) = self.chosen.take() {
+                    let pinned = self.pins(&r);
+                    if let Some(s) = &mut self.setup {
+                        s.pinned = pinned;
+                    }
                     self.begin(r);
                 }
             }
@@ -1200,6 +1439,13 @@ impl Plugin for Pumpkin {
 
     fn form(&mut self, id: &str, v: &Values) {
         match id {
+            "kind" if v.get("kind") == NIGHTLY => {
+                match self.offers.iter().find(|r| r.nightly).cloned() {
+                    Some(r) => self.picked(r),
+                    None => host::notify(false, "there is no nightly for this processor right now"),
+                }
+            }
+            "kind" => self.choosing = true,
             "setup" => {
                 let owner = v.get("owner").trim();
                 if !owner.is_empty() && !server::valid_name(owner) {
@@ -1223,10 +1469,10 @@ impl Plugin for Pumpkin {
                     self.queue.push(format!("whitelist add {owner}"));
                     self.queue.push(format!("op {owner}"));
                 }
-                let label = v.get("version");
-                let Some(r) = self.offers.iter().find(|r| r.label() == label).cloned() else {
+                let Some(r) = self.chosen.take() else {
                     return;
                 };
+                s.pinned = self.pins(&r);
                 (s.version, s.minecraft) = (r.version.clone(), r.minecraft.clone());
                 (s.bedrock_version, s.nightly) = (r.bedrock.clone(), r.nightly);
                 self.begin(r);
@@ -1281,16 +1527,6 @@ impl Plugin for Pumpkin {
                     host::notify(true, "saved");
                 }
             }
-            "version" => {
-                let label = v.get("version");
-                let Some(r) = self.offers.iter().find(|r| r.label() == label).cloned() else {
-                    return;
-                };
-                if self.setup.as_ref().is_some_and(|s| s.version == r.version) {
-                    return host::notify(true, "that is the one you have");
-                }
-                self.change_version(r);
-            }
             "search" => self.search(v.get("text").trim()),
             a if a.starts_with("allow ") => {
                 let n = a["allow ".len()..].to_string();
@@ -1324,7 +1560,7 @@ impl Plugin for Pumpkin {
 plugin!(
     Pumpkin,
     r#"{
-        "id": "pumpkin", "name": "Minecraft", "icon": "▩", "version": "0.2.0", "api": 2,
+        "id": "pumpkin", "name": "Minecraft", "icon": "▩", "version": "0.3.0", "api": 2,
         "author": "ZexCloud",
         "about": "a Minecraft server in a minute, with Pumpkin (pumpkinmc.org), written in Rust",
         "refresh": 1,

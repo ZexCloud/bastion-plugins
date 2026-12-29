@@ -31,10 +31,12 @@ pub struct Setup {
     pub secret: String,
     /// of the program that was fetched
     pub version: String,
-    /// the one Minecraft version that may join
+    /// the Minecraft version it is made for
     pub minecraft: String,
     pub bedrock_version: String,
     pub nightly: bool,
+    /// chosen for its Minecraft version, although there was a newer one
+    pub pinned: bool,
 }
 
 impl Default for Setup {
@@ -57,6 +59,7 @@ impl Default for Setup {
             minecraft: String::new(),
             bedrock_version: String::new(),
             nightly: false,
+            pinned: false,
         }
     }
 }
@@ -161,18 +164,73 @@ pub fn secret() -> Result<String, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub players: Vec<String>,
+    /// can be more than there are names
+    pub count: usize,
+    /// `26.4.1`, or `1.7.2-26.2` where all of these can join
     pub minecraft: String,
 }
 
-pub fn status(port: u16, secret: &str) -> Result<Status, String> {
-    let v = ask(port, secret, "minecraft:server/status")?;
+fn names(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect()
+}
+
+pub fn status(s: &Setup) -> Result<Status, String> {
+    let Ok(v) = ask(s.ask_port, &s.secret, "minecraft:server/status") else {
+        // Pumpkin before 0.2.1 cannot be asked that way
+        return listed(s.port);
+    };
+    let players = names(&v["players"]);
     Ok(Status {
-        players: v["players"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["name"].as_str().map(String::from))
-            .collect(),
+        count: players.len(),
+        players,
+        minecraft: v["version"]["name"].as_str().unwrap_or("").into(),
+    })
+}
+
+/// Ask like the game does for its list of servers. That gives a dozen names at most.
+fn listed(port: u16) -> Result<Status, String> {
+    use std::io::{Read, Write};
+    let e = |e: std::io::Error| e.to_string();
+    let wait = Duration::from_secs(2);
+    let to = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&to, wait).map_err(e)?;
+    s.set_read_timeout(Some(wait)).map_err(e)?;
+    s.set_write_timeout(Some(wait)).map_err(e)?;
+    // packet 0: protocol 0, the address, the port, "I want to know the status"; then the question
+    let mut hello = vec![0, 0, 9];
+    hello.extend(b"127.0.0.1");
+    hello.extend(port.to_be_bytes());
+    hello.push(1);
+    let mut out = vec![hello.len() as u8];
+    out.extend(hello);
+    out.extend([1, 0]);
+    s.write_all(&out).map_err(e)?;
+    let mut number = || -> Result<usize, String> {
+        let mut n = 0;
+        for i in 0..5 {
+            let mut b = [0];
+            s.read_exact(&mut b).map_err(e)?;
+            n |= usize::from(b[0] & 0x7f) << (7 * i);
+            if b[0] & 0x80 == 0 {
+                return Ok(n);
+            }
+        }
+        Err("not a Minecraft server".into())
+    };
+    let (_, id, n) = (number()?, number()?, number()?);
+    if id != 0 || n > 1 << 20 {
+        return Err("not a Minecraft server".into());
+    }
+    let mut b = vec![0; n];
+    s.read_exact(&mut b).map_err(e)?;
+    let v: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+    Ok(Status {
+        players: names(&v["players"]["sample"]),
+        count: v["players"]["online"].as_u64().unwrap_or(0) as usize,
         minecraft: v["version"]["name"].as_str().unwrap_or("").into(),
     })
 }
@@ -307,6 +365,34 @@ mod tests {
         let again = s.clone();
         s.fill_in();
         assert_eq!(s, again);
+    }
+
+    #[test]
+    fn an_old_server_is_asked_like_the_game_does() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0; 18];
+            c.read_exact(&mut b).unwrap();
+            let pad = "x".repeat(200);
+            let j = format!(
+                r#"{{"version":{{"name":"1.7.2-26.2"}},"players":{{"online":13,"sample":[{{"name":"jeb_"}}]}},"description":"{pad}"}}"#
+            );
+            let two = |n: usize| [(n & 0x7f) as u8 | 0x80, (n >> 7) as u8];
+            let mut o = two(j.len() + 3).to_vec();
+            o.push(0);
+            o.extend(two(j.len()));
+            o.extend(j.bytes());
+            c.write_all(&o).unwrap();
+            b
+        });
+        let s = listed(port).unwrap();
+        assert_eq!((s.players, s.count), (vec!["jeb_".to_string()], 13));
+        assert_eq!(s.minecraft, "1.7.2-26.2");
+        let b = t.join().unwrap();
+        assert_eq!((b[0], b[15], b[16], b[17]), (15, 1, 1, 0));
     }
 
     #[test]

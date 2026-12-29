@@ -21,17 +21,17 @@
     {
       "id": "pumpkin",
       "name": "Minecraft",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "about": "a Minecraft server in a minute, with Pumpkin (pumpkinmc.org), written in Rust",
       "author": "ZexCloud",
       "files": {
         "aarch64": {
-          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.2.0-linux-aarch64",
-          "sha256": "78c311e48b8c4a832777ac4de18fd87de541231bf779478a8eaac5ee388aec00"
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.3.0-linux-aarch64",
+          "sha256": "a4943360dd6887d9d323153185f87bc7c5302251a1b4fb4e7506c66eafacbb13"
         },
         "x86_64": {
-          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.2.0-linux-x86_64",
-          "sha256": "8a3972d17523da4921d99fc7670532167fda7ad0eb54ea4557b95563a54524de"
+          "url": "https://github.com/ZexCloud/bastion-plugins/releases/download/files/pumpkin-0.3.0-linux-x86_64",
+          "sha256": "be6419d63746470bc909f607e747352e4e2199fb4c59ff2e4663a45839c2dc71"
         }
       }
     },

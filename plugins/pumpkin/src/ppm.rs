@@ -160,7 +160,9 @@ fn last_line(s: &str) -> Option<String> {
 }
 
 /// How ppm names a plugin that is switched off; Pumpkin passes over it.
-const OFF: &str = ".wasm.deactivated";
+pub const OFF: &str = ".wasm.deactivated";
+/// The file that lets players with an older Minecraft in.
+pub const OLDER: &str = "pumpkin-java-multiversion";
 
 /// A plugin's file in the server's folder.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -209,7 +211,11 @@ pub fn files(data: &Path) -> Vec<File> {
             Some(File {
                 stem: stem.into(),
                 on,
-                name: l.map_or(stem, |l| &l.name).into(),
+                name: match l {
+                    Some(l) => l.name.clone(),
+                    None if stem == OLDER => "Older Minecraft versions".into(),
+                    None => stem.into(),
+                },
                 version: l.and_then(|l| l.version.clone()).unwrap_or_default(),
             })
         })

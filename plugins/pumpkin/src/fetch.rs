@@ -13,19 +13,28 @@ use std::{
 
 const SERVER: &str = "Pumpkin-MC/Pumpkin";
 const PPM: &str = "Pumpkin-MC/ppm";
+/// Pumpkin-MC's own plugin for players with an older Minecraft. They have no release of it yet, so
+/// their build is kept here: a file for each Minecraft version it was made for.
+const OLDER_AT: &str = "ZexCloud/bastion-plugins/releases/tags/java-multiversion";
+/// The oldest Minecraft it lets in, and Pumpkin 0.1, which did so by itself.
+pub const OLDEST: &str = "1.7.2";
 
 /// A program to fetch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Release {
     /// `0.3.1` or `nightly 2026-12-26`
     pub version: String,
-    /// the one Minecraft version whose players it lets in; empty = not known
+    /// the Minecraft version it is made for; empty = not known
     pub minecraft: String,
     pub bedrock: String,
     pub nightly: bool,
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    /// when it came out: `2026-12-25`
+    pub date: String,
+    /// what lets players with an older Minecraft in
+    pub older: Option<Box<Release>>,
 }
 
 impl Release {
@@ -36,6 +45,25 @@ impl Release {
             "" => format!("{kind}{}", self.version),
             m => format!("Minecraft {m} · {kind}{}", self.version),
         }
+    }
+
+    /// Which Minecraft versions may join.
+    pub fn players(&self) -> String {
+        match self.minecraft.as_str() {
+            "" => "the newest".into(),
+            m if self.older.is_some() || self.version.starts_with("0.1.") => {
+                format!("{OLDEST} to {m}")
+            }
+            m => format!("only {m}"),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.size + self.older.as_ref().map_or(0, |o| o.size)
+    }
+
+    pub fn megabytes(&self) -> u64 {
+        self.bytes() / 1_000_000
     }
 }
 
@@ -65,6 +93,11 @@ fn file(v: &Value, names: &[&str]) -> Result<Release, String> {
         url: a["browser_download_url"].as_str().unwrap_or("").into(),
         sha256: sha256.into(),
         size: a["size"].as_u64().unwrap_or(0),
+        date: v["published_at"]
+            .as_str()
+            .and_then(|d| d.get(..10))
+            .unwrap_or("")
+            .into(),
         ..Default::default()
     })
 }
@@ -79,8 +112,7 @@ fn server_names(arch: &str, modern: bool) -> &'static [&'static str] {
     }
 }
 
-/// The newest stable release for each Minecraft version, newest first. Older ones cannot be asked
-/// who is playing.
+/// Every stable release, newest first.
 fn stable(list: &Value, names: &[&str]) -> Vec<Release> {
     let mut v: Vec<Release> = vec![];
     for r in list.as_array().into_iter().flatten() {
@@ -90,12 +122,6 @@ fn stable(list: &Value, names: &[&str]) -> Vec<Release> {
         let Some((p, java, bedrock)) = versions(r["tag_name"].as_str().unwrap_or("")) else {
             continue;
         };
-        if p.starts_with("0.0.") || p.starts_with("0.1.") || p == "0.2.0" || p == "0.2.1" {
-            continue;
-        }
-        if v.iter().any(|x| x.minecraft == java) {
-            continue;
-        }
         if let Ok(f) = file(r, names) {
             v.push(Release {
                 version: p,
@@ -166,16 +192,34 @@ fn ask(url: &str) -> Result<String, String> {
     }
 }
 
-/// What can be installed: newest stable, nightly, then stable ones for older Minecraft versions.
+/// The plugin for older players that is made for this Minecraft version.
+fn older(v: &Value, minecraft: &str) -> Option<Box<Release>> {
+    if minecraft.is_empty() {
+        return None;
+    }
+    file(v, &[&format!("java-multiversion-{minecraft}.wasm")])
+        .ok()
+        .map(Box::new)
+}
+
+/// What can be installed: all stable ones, the newest first, and the nightly.
 pub fn offers() -> Result<Vec<Release>, String> {
     let t = ask(&format!(
-        "https://api.github.com/repos/{SERVER}/releases?per_page=30"
+        "https://api.github.com/repos/{SERVER}/releases?per_page=100"
     ))?;
     let list: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
     let names = server_names(std::env::consts::ARCH, modern());
     let mut v = stable(&list, names);
     if let Some(n) = nightly(&list, names) {
-        v.insert(v.len().min(1), n);
+        v.push(n);
+    }
+    // without it only the players with the right version get in
+    if let Ok(t) = ask(&format!("https://api.github.com/repos/{OLDER_AT}"))
+        && let Ok(list) = serde_json::from_str::<Value>(&t)
+    {
+        for r in &mut v {
+            r.older = older(&list, &r.minecraft);
+        }
     }
     if v.is_empty() {
         return Err("there is no Pumpkin for this processor".into());
@@ -223,6 +267,8 @@ fn modern() -> bool {
     false
 }
 
+pub const OLDER_NEW: &str = "older.new";
+
 /// A download on its way.
 pub struct Fetching {
     pub release: Release,
@@ -231,16 +277,21 @@ pub struct Fetching {
 }
 
 impl Fetching {
-    /// Ends up at `to`.
+    /// Ends up at `to`, and what goes with it in `older.new` next to it.
     pub fn begin(release: Release, to: &Path) -> Result<Self, String> {
         if let Some(d) = to.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         let part = to.with_extension(format!("part{}", std::process::id()));
+        let _ = std::fs::remove_file(to.with_file_name(OLDER_NEW));
         let (tx, done) = channel();
         let (r, p, to) = (release.clone(), part.clone(), to.to_path_buf());
         std::thread::spawn(move || {
-            let res = get(&r, &p, &to);
+            let res = match &r.older {
+                Some(o) => plain(o, &to.with_file_name(OLDER_NEW)),
+                None => Ok(()),
+            };
+            let res = res.and_then(|_| get(&r, &p, &to));
             if res.is_err() {
                 let _ = std::fs::remove_file(&p);
             }
@@ -255,8 +306,9 @@ impl Fetching {
 
     /// 0 to 1.
     pub fn part(&self) -> f64 {
-        let have = std::fs::metadata(&self.part).map_or(0, |m| m.len());
-        (have as f64 / self.release.size.max(1) as f64).min(1.0)
+        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let have = len(&self.part) + len(&self.part.with_file_name(OLDER_NEW));
+        (have as f64 / self.release.bytes().max(1) as f64).min(1.0)
     }
 
     pub fn finished(&self) -> Option<Result<(), String>> {
@@ -264,11 +316,52 @@ impl Fetching {
     }
 }
 
+/// A program.
 pub fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
+    load(r, part)?;
+    let say = |e: std::io::Error| e.to_string();
+    std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755)).map_err(say)?;
+    let cache = to.parent().ok_or("no folder")?;
+    crate::lib_c::provide(part, cache, to.ends_with("pumpkin.new"))?;
+    std::fs::rename(part, to).map_err(say)
+}
+
+/// A file that is not a program.
+pub fn plain(r: &Release, to: &Path) -> Result<(), String> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let part = to.with_extension(format!("part{}", std::process::id()));
+    let res = load(r, &part).and_then(|_| std::fs::rename(&part, to).map_err(|e| e.to_string()));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+/// Is this file the one of the release?
+pub fn is(r: &Release, file: &Path) -> bool {
+    sum(file).is_ok_and(|s| s.eq_ignore_ascii_case(&r.sha256))
+}
+
+fn sum(file: &Path) -> Result<String, String> {
+    let say = |e: std::io::Error| e.to_string();
+    let mut f = std::fs::File::open(file).map_err(say)?;
+    let (mut h, mut b) = (Sha256::new(), vec![0; 1 << 16]);
+    loop {
+        match f.read(&mut b).map_err(say)? {
+            0 => break,
+            n => h.update(&b[..n]),
+        }
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn load(r: &Release, to: &Path) -> Result<(), String> {
     let o = Command::new("curl")
         .args(["-q", "-fsSL", "--proto", "=https", "--retry", "3", "-o"])
-        .arg(part)
+        .arg(to)
         .arg("--url")
         .arg(&r.url)
         // standard output is how a plugin talks to Bastion
@@ -280,23 +373,10 @@ pub fn get(r: &Release, part: &Path, to: &Path) -> Result<(), String> {
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
-    let say = |e: std::io::Error| e.to_string();
-    let mut f = std::fs::File::open(part).map_err(say)?;
-    let (mut h, mut b) = (Sha256::new(), vec![0; 1 << 16]);
-    loop {
-        match f.read(&mut b).map_err(say)? {
-            0 => break,
-            n => h.update(&b[..n]),
-        }
-    }
-    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if !got.eq_ignore_ascii_case(&r.sha256) {
+    if !is(r, to) {
         return Err("the download is damaged (wrong checksum); try again".into());
     }
-    std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755)).map_err(say)?;
-    let cache = to.parent().ok_or("no folder")?;
-    crate::lib_c::provide(part, cache, to.ends_with("pumpkin.new"))?;
-    std::fs::rename(part, to).map_err(say)
+    Ok(())
 }
 
 /// Left by a dashboard that was closed during a download.
@@ -344,11 +424,35 @@ mod tests {
             [
                 "Minecraft 26.4.1 · stable 0.3.1",
                 "Minecraft 26.4 · stable 0.3.0",
-                "Minecraft 26.3 · stable 0.2.3"
+                "Minecraft 26.3 · stable 0.2.3",
+                "Minecraft 26.3 · stable 0.2.2",
+                "Minecraft 26.2 · stable 0.1.0-dev"
             ]
         );
         assert_eq!(v[0].url, "https://x/pumpkin-X64-Linux");
         assert_eq!(v[0].bedrock, "26.70");
+        // who can join
+        let extra = json!({"assets": [f("java-multiversion-26.4.1.wasm"), f("LICENSE")]});
+        let who = |r: &Release| {
+            Release {
+                older: older(&extra, &r.minecraft),
+                ..r.clone()
+            }
+            .players()
+        };
+        let w: Vec<String> = v.iter().map(who).collect();
+        assert_eq!(
+            w,
+            [
+                "1.7.2 to 26.4.1",
+                "only 26.4",
+                "only 26.3",
+                "only 26.3",
+                "1.7.2 to 26.2"
+            ]
+        );
+        assert_eq!(Release::default().players(), "the newest");
+        assert!(older(&extra, "").is_none());
         assert_eq!(nightly(&list, names).unwrap().label(), "nightly 2026-12-26");
         let url = |a, m| stable(&list, server_names(a, m))[0].url.clone();
         assert_eq!(url("x86_64", true), "https://x/pumpkin-X64-v3-Linux");
